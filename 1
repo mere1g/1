@@ -1,0 +1,210 @@
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+from typing import Optional, List, Union
+import re
+
+app = FastAPI(title="Калькулятор", description="Простой калькулятор с поддержкой сложных выражений")
+
+class Operation(BaseModel):
+    a: Union[float, str]
+    op: str
+    b: Union[float, str]
+
+class ExpressionRequest(BaseModel):
+    expression: str
+
+current_expression = ""
+
+class Calculator:
+    def __init__(self):
+        self.operators = {
+            '+': lambda x, y: x + y,
+            '-': lambda x, y: x - y,
+            '*': lambda x, y: x * y,
+            '/': lambda x, y: x / y if y != 0 else self._handle_division_by_zero()
+        }
+        self.precedence = {'+': 1, '-': 1, '*': 2, '/': 2}
+    
+    def _handle_division_by_zero(self):
+        raise HTTPException(status_code=400, detail="Деление на ноль не допускается")
+    
+    def _apply_operator(self, operators: List[str], values: List[float]):
+        operator = operators.pop()
+        right = values.pop()
+        left = values.pop()
+        result = self.operators[operator](left, right)
+        values.append(result)
+    
+    def _evaluate_expression(self, tokens: List[str]) -> float:
+        values = []
+        operators = []
+        
+        i = 0
+        while i < len(tokens):
+            token = tokens[i]
+            
+            if token.replace('.', '').isdigit() or (token[0] == '-' and token[1:].replace('.', '').isdigit()):
+                values.append(float(token))
+            elif token == '(':
+                operators.append(token)
+            elif token == ')':
+                while operators and operators[-1] != '(':
+                    self._apply_operator(operators, values)
+                operators.pop()   '('
+            elif token in self.operators:
+                while (operators and operators[-1] in self.operators and 
+                       self.precedence[operators[-1]] >= self.precedence[token]):
+                    self._apply_operator(operators, values)
+                operators.append(token)
+            
+            i += 1
+
+        while operators:
+            self._apply_operator(operators, values)
+        
+        return values[0] if values else 0
+    
+    def parse_expression(self, expression: str) -> float:
+        expression = expression.replace(' ', '')
+        
+        tokens = []
+        i = 0
+        while i < len(expression):
+            char = expression[i]
+            
+            if char.isdigit() or char == '.':
+                j = i
+                while j < len(expression) and (expression[j].isdigit() or expression[j] == '.'):
+                    j += 1
+                tokens.append(expression[i:j])
+                i = j
+            elif char in self.operators or char in '()':
+                if char == '-' and (not tokens or tokens[-1] in '(+'):
+                    tokens.append('0')
+                    tokens.append('-')
+                else:
+                    tokens.append(char)
+                i += 1
+            else:
+                raise HTTPException(status_code=400, detail=f"Недопустимый символ: {char}")
+        
+        try:
+            return self._evaluate_expression(tokens)
+        except IndexError:
+            raise HTTPException(status_code=400, detail="Некорректное выражение")
+        except ZeroDivisionError:
+            raise HTTPException(status_code=400, detail="Деление на ноль")
+
+calculator = Calculator()
+
+@app.get("/")
+async def root():
+    return {"message": "Добро пожаловать в калькулятор!"}
+
+@app.get("/add/{a}/{b}")
+async def add(a: float, b: float):
+    """Сложение двух чисел"""
+    return {"result": a + b}
+
+@app.get("/subtract/{a}/{b}")
+async def subtract(a: float, b: float):
+    """Вычитание двух чисел"""
+    return {"result": a - b}
+
+@app.get("/multiply/{a}/{b}")
+async def multiply(a: float, b: float):
+    """Умножение двух чисел"""
+    return {"result": a * b}
+
+@app.post("/divide")
+async def divide(operation: Operation):
+    """Деление двух чисел"""
+    if operation.b == 0:
+        raise HTTPException(status_code=400, detail="Деление на ноль не допускается")
+    return {"result": operation.a / operation.b}
+
+@app.post("/expression/simple")
+async def create_simple_expression(operation: Operation):
+    """Создание простого выражения a op b"""
+    global current_expression
+    
+    a_str = str(operation.a) if isinstance(operation.a, (int, float)) else operation.a
+    b_str = str(operation.b) if isinstance(operation.b, (int, float)) else operation.b
+    
+    new_expression = f"({a_str} {operation.op} {b_str})"
+    
+    if current_expression:
+        current_expression = f"({current_expression} {operation.op} {b_str})"
+    else:
+        current_expression = new_expression
+    
+    return {
+        "expression": current_expression,
+        "message": "Выражение добавлено"
+    }
+
+@app.post("/expression/complex")
+async def create_complex_expression(request: ExpressionRequest):
+    """Создание сложного выражения из строки"""
+    global current_expression
+    current_expression = request.expression
+    return {
+        "expression": current_expression,
+        "message": "Сложное выражение установлено"
+    }
+
+@app.get("/expression")
+async def get_current_expression():
+    """Получить текущее выражение"""
+    return {
+        "expression": current_expression if current_expression else "Выражение не задано"
+    }
+
+@app.post("/calculate")
+async def calculate_expression(request: Optional[ExpressionRequest] = None):
+    """Вычислить выражение"""
+    global current_expression
+    
+    expression_to_calculate = current_expression
+    
+    if request and request.expression:
+        expression_to_calculate = request.expression
+    
+    if not expression_to_calculate:
+        raise HTTPException(status_code=400, detail="Выражение не задано")
+    
+    try:
+        result = calculator.parse_expression(expression_to_calculate)
+        return {
+            "expression": expression_to_calculate,
+            "result": result
+        }
+    except HTTPException as e:
+        raise e
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Ошибка вычисления: {str(e)}")
+
+@app.post("/calculate/direct")
+async def calculate_direct(request: ExpressionRequest):
+    """Непосредственное вычисление выражения без сохранения"""
+    try:
+        result = calculator.parse_expression(request.expression)
+        return {
+            "expression": request.expression,
+            "result": result
+        }
+    except HTTPException as e:
+        raise e
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Ошибка вычисления: {str(e)}")
+
+@app.delete("/expression")
+async def reset_expression():
+    """Сбросить текущее выражение"""
+    global current_expression
+    current_expression = ""
+    return {"message": "Выражение сброшено"}
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
